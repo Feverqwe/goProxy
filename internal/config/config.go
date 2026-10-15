@@ -43,6 +43,8 @@ func LoadConfig(configPath string, cacheManager *cache.CacheManager, httpClientF
 		if err := yaml.NewDecoder(file).Decode(config); err != nil {
 			return nil, fmt.Errorf("error parsing config file: %v", err)
 		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("error accessing config file: %w", err)
 	} else {
 		config = defaultConfig()
 
