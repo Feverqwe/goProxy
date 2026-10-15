@@ -239,7 +239,10 @@ func makeExternalDNSParameters(hostname string, options ExternalDNSOptions) (ext
 		}
 	}
 
-	parameters.flightKey = parameters.cacheKey + "\x00source=" + sourceIP
+	// A resolver can return different answers for different source interfaces.
+	// Keep both cached answers and in-flight lookups scoped to that binding.
+	parameters.cacheKey += "\x00source=" + sourceIP
+	parameters.flightKey = parameters.cacheKey
 	return parameters, nil
 }
 

@@ -79,11 +79,37 @@ func TestExternalDNSFlightKeyIncludesSourceBinding(t *testing.T) {
 		t.Fatalf("make new parameters: %v", err)
 	}
 
-	if oldParameters.cacheKey != newParameters.cacheKey {
-		t.Fatal("source binding unexpectedly changed the DNS result cache key")
+	if oldParameters.cacheKey == newParameters.cacheKey {
+		t.Fatal("source binding did not change the DNS result cache key")
 	}
 	if oldParameters.flightKey == newParameters.flightKey {
 		t.Fatal("source binding did not change the in-flight lookup key")
+	}
+}
+
+func TestExternalDNSCacheDoesNotReuseAnotherSourceResult(t *testing.T) {
+	manager := NewCacheManager()
+	oldParameters, err := makeExternalDNSParameters("split.example", ExternalDNSOptions{
+		Server: "192.0.2.53", SourceIPv4: "192.0.2.10",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newParameters, err := makeExternalDNSParameters("split.example", ExternalDNSOptions{
+		Server: "192.0.2.53", SourceIPv4: "192.0.2.20",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.dnsCache.Add(oldParameters.cacheKey, []net.IP{net.ParseIP("192.0.2.100")})
+	want := net.ParseIP("192.0.2.200")
+	ips, err := manager.resolveCached(context.Background(), newParameters.cacheKey, newParameters.flightKey,
+		func(context.Context) ([]net.IP, error) { return []net.IP{want}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(want) {
+		t.Fatalf("new source resolved to %v, want %s", ips, want)
 	}
 }
 
