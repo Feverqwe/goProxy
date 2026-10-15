@@ -80,21 +80,24 @@ func downloadAndCacheFile(downloadURL string, cacheOnly bool, httpClientFunc HTT
 }
 
 func downloadWithClient(downloadURL, cacheFile string, client *http.Client, logger *logging.Logger) (string, error) {
-	resp, err := client.Get(downloadURL)
+	path, err := downloadToCache(downloadURL, cacheFile, client, logger)
 	if err != nil {
 		if _, cacheErr := os.Stat(cacheFile); cacheErr == nil {
 			logger.Warn("Failed to download %s: %v, using cached file", downloadURL, err)
 			return cacheFile, nil
 		}
+	}
+	return path, err
+}
+
+func downloadToCache(downloadURL, cacheFile string, client *http.Client, logger *logging.Logger) (string, error) {
+	resp, err := client.Get(downloadURL)
+	if err != nil {
 		return "", fmt.Errorf("failed to download %s: %v", downloadURL, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		if _, cacheErr := os.Stat(cacheFile); cacheErr == nil {
-			logger.Warn("Failed to download %s: status %d, using cached file", downloadURL, resp.StatusCode)
-			return cacheFile, nil
-		}
 		return "", fmt.Errorf("failed to download %s: status %d", downloadURL, resp.StatusCode)
 	}
 
@@ -103,6 +106,7 @@ func downloadWithClient(downloadURL, cacheFile string, client *http.Client, logg
 	if err != nil {
 		return "", fmt.Errorf("failed to create temporary file: %v", err)
 	}
+	defer os.Remove(tempFile)
 	defer file.Close()
 
 	_, err = io.Copy(file, resp.Body)
@@ -110,7 +114,9 @@ func downloadWithClient(downloadURL, cacheFile string, client *http.Client, logg
 		return "", fmt.Errorf("failed to write temporary file: %v", err)
 	}
 
-	file.Close()
+	if err := file.Close(); err != nil {
+		return "", fmt.Errorf("failed to close temporary file: %v", err)
+	}
 
 	if _, err := os.Stat(cacheFile); err == nil {
 		os.Remove(cacheFile)
