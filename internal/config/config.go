@@ -53,6 +53,10 @@ func LoadConfig(configPath string, cacheManager *cache.CacheManager, httpClientF
 		}
 	}
 
+	if err := config.validateProxyReferences(); err != nil {
+		return nil, fmt.Errorf("invalid configuration %s: %w", configPath, err)
+	}
+
 	config.cache = cacheManager
 	config.configPath = configPath
 	config.logger = logger
@@ -60,6 +64,18 @@ func LoadConfig(configPath string, cacheManager *cache.CacheManager, httpClientF
 	config.afterLoad(httpClientFunc, cacheOnly, forceReload, config.AutoReloadHours*3600)
 
 	return config, nil
+}
+
+func (c *ProxyConfig) validateProxyReferences() error {
+	if _, exists := c.Proxies[c.DefaultProxy]; !exists {
+		return fmt.Errorf("defaultProxy %q is not defined in proxies", c.DefaultProxy)
+	}
+	for i, rule := range c.Rules {
+		if _, exists := c.Proxies[rule.Proxy]; !exists {
+			return fmt.Errorf("rules[%d].proxy %q is not defined in proxies", i, rule.Proxy)
+		}
+	}
+	return nil
 }
 
 func (c *ProxyConfig) afterLoad(httpClientFunc HTTPClientFunc, cacheOnly bool, forceReload bool, ttl int) {
