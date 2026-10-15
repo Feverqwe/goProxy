@@ -83,7 +83,7 @@ func (c *ProxyConfig) preParseRuleLists(configDir string, cacheOnly bool, httpCl
 					list := c.loadExternalRuleList(cleanToken, expandWildcardDomains, configDir, cacheOnly, httpClientFunc, forceReload, ttl)
 					for _, line := range list {
 						if isNegation {
-							expanded = append(expanded, "!"+line)
+							expanded = append(expanded, "!"+strings.TrimPrefix(line, "!"))
 						} else {
 							expanded = append(expanded, line)
 						}

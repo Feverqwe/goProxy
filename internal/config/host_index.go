@@ -105,7 +105,7 @@ func classifyHostToken(token []byte, forceNegation bool) (hostTokenKind, []byte)
 	}
 	negative := forceNegation
 	actual := token
-	if !forceNegation && token[0] == '!' {
+	if token[0] == '!' {
 		negative = true
 		actual = token[1:]
 	}
@@ -130,6 +130,9 @@ func classifyHostToken(token []byte, forceNegation bool) (hostTokenKind, []byte)
 
 func (b *hostRuleBuilder) addFallback(token []byte, forceNegation bool) {
 	if forceNegation {
+		if len(token) > 0 && token[0] == '!' {
+			token = token[1:]
+		}
 		b.patterns = append(b.patterns, "!"+string(token))
 		return
 	}
