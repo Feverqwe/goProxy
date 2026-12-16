@@ -61,6 +61,9 @@ type ProxyHandler struct {
 	logger                 *logging.Logger
 	upstreamProxyTLSConfig *tls.Config
 	mu                     sync.RWMutex
+	routeUpdate            sync.Mutex
+	routeUpdateDone        chan struct{}
+	connections            map[*routedConn]struct{}
 }
 
 func NewProxyHandler(config *config.ProxyConfig, cacheManager *cache.CacheManager, logger *logging.Logger) *ProxyHandler {
@@ -76,6 +79,7 @@ func NewProxyHandler(config *config.ProxyConfig, cacheManager *cache.CacheManage
 		decision:    decision,
 		proxyServer: proxyServer,
 		logger:      logger,
+		connections: make(map[*routedConn]struct{}),
 	}
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -94,29 +98,37 @@ func NewProxyHandler(config *config.ProxyConfig, cacheManager *cache.CacheManage
 }
 
 func (p *ProxyHandler) UpdateConfig(config *config.ProxyConfig, cache *cache.CacheManager) {
-	goproxyLogger := logging.NewGoproxyLoggerAdapter(p.logger)
-	decision := NewProxyDecision(config, cache, p.logger)
-
-	p.mu.Lock()
-	p.decision = decision
-	p.proxyServer.Logger = goproxyLogger
-	p.mu.Unlock()
+	p.replaceDecision(NewProxyDecision(config, cache, p.logger))
 }
 
 func (p *ProxyHandler) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	p.mu.RLock()
-	currentDecision := p.decision
-	p.mu.RUnlock()
-
-	proxyURL, ok := ctx.Value(proxyURLContextKey).(string)
+	selected, ok := ctx.Value(requestRouteContextKey).(requestRoute)
 	if !ok {
-		return nil, fmt.Errorf("proxy URL not found in context")
+		p.mu.RLock()
+		selected.decision = p.decision
+		p.mu.RUnlock()
+		selected.host = destinationHost(addr)
+		selected.proxyURL, ok = ctx.Value(proxyURLContextKey).(string)
+		if !ok {
+			return nil, fmt.Errorf("proxy URL not found in context")
+		}
 	}
 
-	if proxyURL == "#" {
+	if selected.proxyURL == "#" {
 		return nil, fmt.Errorf("connection blocked by proxy configuration")
 	}
 
+	var client net.Conn
+	if tunnel, ok := ctx.Value(tunnelClientContextKey).(*net.Conn); ok {
+		client = *tunnel
+	}
+	destination := routedDestination{host: selected.host}
+	return p.openRoutedConnection(ctx, selected.decision, destination, routeFor(selected.decision, selected.proxyURL), client, func() (net.Conn, error) {
+		return p.dialRoute(ctx, network, addr, selected.decision, selected.proxyURL)
+	})
+}
+
+func (p *ProxyHandler) dialRoute(ctx context.Context, network, addr string, currentDecision *ProxyDecision, proxyURL string) (net.Conn, error) {
 	if proxyURL == "" {
 		return newDirectRouteDialer(currentDecision, p.logger).DialContext(ctx, network, addr)
 	}
@@ -239,14 +251,12 @@ func (p *ProxyHandler) handleRequest(w http.ResponseWriter, r *http.Request, isH
 	currentDecision := p.decision
 	p.mu.RUnlock()
 
-	targetHost := r.URL.Host
+	target := r.URL.Hostname()
 	if isHTTPS {
-		targetHost = r.Host
-	}
-
-	target := targetHost
-	if h, _, err := net.SplitHostPort(targetHost); err == nil {
-		target = h
+		target = r.Host
+		if host, _, err := net.SplitHostPort(target); err == nil {
+			target = host
+		}
 	}
 
 	proxyURL, decisionResult, err := currentDecision.GetProxyForHost(target)
@@ -269,10 +279,26 @@ func (p *ProxyHandler) handleRequest(w http.ResponseWriter, r *http.Request, isH
 		p.logger.Info("HTTP Proxy: %s to %s via proxy %s (rule: '%s')", capitalize(getRequestType(isHTTPS)), target, decisionResult.Proxy, decisionResult.RuleName)
 	}
 
-	ctx := context.WithValue(r.Context(), proxyURLContextKey, proxyURL)
-	r = r.WithContext(ctx)
+	selected := requestRoute{currentDecision, target, proxyURL}
+	ctx := context.WithValue(r.Context(), requestRouteContextKey, selected)
+	if _, canHijack := w.(http.Hijacker); isHTTPS && canHijack {
+		tunnel := &tunnelResponseWriter{ResponseWriter: w}
+		ctx = context.WithValue(ctx, tunnelClientContextKey, &tunnel.client)
+		w = tunnel
+	}
 
-	p.proxyServer.ServeHTTP(w, r)
+	p.proxyServer.ServeHTTP(w, r.WithContext(ctx))
+}
+
+type tunnelResponseWriter struct {
+	http.ResponseWriter
+	client net.Conn
+}
+
+func (w *tunnelResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	w.client = conn
+	return conn, rw, err
 }
 
 func getRequestType(isHTTPS bool) string {
@@ -312,8 +338,7 @@ func (p *ProxyHandler) GetHTTPClient(targetURL string) (*http.Client, error) {
 	}
 
 	transport := &roundTripperWithContext{
-		base:     p.proxyServer.Tr,
-		proxyURL: proxyURL,
+		handler: p,
 	}
 
 	if proxyURL == "" {
@@ -329,13 +354,27 @@ func (p *ProxyHandler) GetHTTPClient(targetURL string) (*http.Client, error) {
 }
 
 type roundTripperWithContext struct {
-	base     *http.Transport
-	proxyURL string
+	handler *ProxyHandler
 }
 
 func (rt *roundTripperWithContext) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := context.WithValue(req.Context(), proxyURLContextKey, rt.proxyURL)
-	return rt.base.RoundTrip(req.WithContext(ctx))
+	rt.handler.mu.RLock()
+	decision := rt.handler.decision
+	rt.handler.mu.RUnlock()
+	host := req.URL.Hostname()
+	proxyURL, _, err := decision.GetProxyForHost(host)
+	if err != nil || proxyURL == "#" {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("request blocked by proxy configuration")
+	}
+	selected := requestRoute{decision, host, proxyURL}
+	ctx := context.WithValue(req.Context(), requestRouteContextKey, selected)
+	return rt.handler.proxyServer.Tr.RoundTrip(req.WithContext(ctx))
 }
 
 func (p *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

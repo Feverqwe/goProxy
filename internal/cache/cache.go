@@ -19,7 +19,7 @@ const (
 )
 
 type CacheManager struct {
-	globCache map[string]glob.Glob
+	globCache map[string]*glob.Pattern
 	cidrCache map[string]*net.IPNet
 	dnsCache  *lru.LRU[string, []net.IP]
 	dnsGroup  singleflight.Group
@@ -43,13 +43,13 @@ func NewCacheManager() *CacheManager {
 	dnsCache := lru.NewLRU[string, []net.IP](1000, nil, IPResolutionTTL)
 
 	return &CacheManager{
-		globCache: make(map[string]glob.Glob),
+		globCache: make(map[string]*glob.Pattern),
 		cidrCache: make(map[string]*net.IPNet),
 		dnsCache:  dnsCache,
 	}
 }
 
-func (c *CacheManager) GetGlob(pattern string) (glob.Glob, error) {
+func (c *CacheManager) GetGlob(pattern string) (*glob.Pattern, error) {
 	c.mu.RLock()
 	if g, exists := c.globCache[pattern]; exists {
 		c.mu.RUnlock()
@@ -104,6 +104,19 @@ func (c *CacheManager) GetCIDRNet(cidr string) (*net.IPNet, error) {
 
 func (c *CacheManager) ResolveHost(hostname string) ([]net.IP, error) {
 	return c.ResolveHostContext(context.Background(), hostname)
+}
+
+// LookupCachedHost accepts literal IP addresses and reads the system DNS cache.
+// It does not start a lookup or wait for one in flight.
+func (c *CacheManager) LookupCachedHost(hostname string) ([]net.IP, bool) {
+	if ip := net.ParseIP(hostname); ip != nil {
+		return []net.IP{ip}, true
+	}
+	ips, ok := c.dnsCache.Get(hostname)
+	if !ok {
+		return nil, false
+	}
+	return cloneIPs(ips), true
 }
 
 func (c *CacheManager) ResolveHostContext(ctx context.Context, hostname string) ([]net.IP, error) {
@@ -250,7 +263,7 @@ func (c *CacheManager) PrecompilePatterns(hostPatterns, ipPatterns []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.globCache = make(map[string]glob.Glob)
+	c.globCache = make(map[string]*glob.Pattern)
 	c.cidrCache = make(map[string]*net.IPNet)
 
 	for _, pattern := range hostPatterns {

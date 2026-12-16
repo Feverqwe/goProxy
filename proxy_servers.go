@@ -12,24 +12,82 @@ import (
 )
 
 type runningHTTPServer struct {
-	server   *http.Server
-	listener net.Listener
-	close    sync.Once
+	server      *http.Server
+	listener    net.Listener
+	close       sync.Once
+	mu          sync.Mutex
+	closed      bool
+	connections map[*trackedHTTPConn]struct{}
 }
 
-func startHTTPProxyServer(addr string, handler http.Handler) (*runningHTTPServer, <-chan error, error) {
+type trackedHTTPListener struct {
+	net.Listener
+	owner *runningHTTPServer
+}
+
+func (l *trackedHTTPListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tracked := &trackedHTTPConn{Conn: conn, owner: l.owner}
+	l.owner.mu.Lock()
+	defer l.owner.mu.Unlock()
+	if l.owner.closed {
+		conn.Close()
+		return nil, net.ErrClosed
+	}
+	l.owner.connections[tracked] = struct{}{}
+	return tracked, nil
+}
+
+// Track connection ownership beyond HTTP Hijack, which transfers CONNECT
+// tunnels out of http.Server's normal shutdown bookkeeping.
+type trackedHTTPConn struct {
+	net.Conn
+	owner *runningHTTPServer
+}
+
+func (c *trackedHTTPConn) Close() error {
+	err := c.Conn.Close()
+	c.owner.mu.Lock()
+	delete(c.owner.connections, c)
+	c.owner.mu.Unlock()
+	return err
+}
+
+func (c *trackedHTTPConn) CloseWrite() error {
+	if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return conn.CloseWrite()
+	}
+	return fmt.Errorf("connection type %T does not support CloseWrite", c.Conn)
+}
+
+func (c *trackedHTTPConn) CloseRead() error {
+	if conn, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return conn.CloseRead()
+	}
+	return nil
+}
+
+func bindHTTPProxyServer(addr string, handler http.Handler) (*runningHTTPServer, error) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listen HTTP proxy on %s: %w", addr, err)
+		return nil, fmt.Errorf("listen HTTP proxy on %s: %w", addr, err)
 	}
 
 	running := &runningHTTPServer{
-		server:   &http.Server{Addr: addr, Handler: handler},
-		listener: listener,
+		server:      &http.Server{Addr: addr, Handler: handler},
+		connections: make(map[*trackedHTTPConn]struct{}),
 	}
+	running.listener = &trackedHTTPListener{Listener: listener, owner: running}
+	return running, nil
+}
+
+func (s *runningHTTPServer) serve() <-chan error {
 	serveErr := make(chan error, 1)
 	go func() {
-		err := running.server.Serve(listener)
+		err := s.server.Serve(s.listener)
 		if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 			err = nil
 		}
@@ -37,7 +95,7 @@ func startHTTPProxyServer(addr string, handler http.Handler) (*runningHTTPServer
 		close(serveErr)
 	}()
 
-	return running, serveErr, nil
+	return serveErr
 }
 
 func (s *runningHTTPServer) Close() error {
@@ -46,6 +104,16 @@ func (s *runningHTTPServer) Close() error {
 	}
 	var closeErr error
 	s.close.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		connections := make([]*trackedHTTPConn, 0, len(s.connections))
+		for conn := range s.connections {
+			connections = append(connections, conn)
+		}
+		s.mu.Unlock()
+		for _, conn := range connections {
+			conn.Close()
+		}
 		listenerErr := s.listener.Close()
 		if errors.Is(listenerErr, net.ErrClosed) {
 			listenerErr = nil
@@ -64,12 +132,15 @@ type runningSOCKS5Server struct {
 	tcpListener *net.TCPListener
 	udpConn     *net.UDPConn
 	close       sync.Once
+	mu          sync.Mutex
+	connections map[*net.TCPConn]struct{}
+	closed      bool
 }
 
-func startSOCKS5ProxyServer(addr string, handler socks5.Handler) (*runningSOCKS5Server, <-chan error, error) {
+func bindSOCKS5ProxyServer(addr string, handler socks5.Handler) (*runningSOCKS5Server, error) {
 	server, err := socks5.NewClassicServer(addr, "", "", "", 30, 30)
 	if err != nil {
-		return nil, nil, fmt.Errorf("initialize SOCKS5 proxy on %s: %w", addr, err)
+		return nil, fmt.Errorf("initialize SOCKS5 proxy on %s: %w", addr, err)
 	}
 	if handler == nil {
 		handler = &socks5.DefaultHandle{}
@@ -78,46 +149,50 @@ func startSOCKS5ProxyServer(addr string, handler socks5.Handler) (*runningSOCKS5
 
 	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolve SOCKS5 TCP address %s: %w", addr, err)
+		return nil, fmt.Errorf("resolve SOCKS5 TCP address %s: %w", addr, err)
 	}
 	tcpListener, err := net.ListenTCP("tcp", tcpAddr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listen SOCKS5 TCP on %s: %w", addr, err)
+		return nil, fmt.Errorf("listen SOCKS5 TCP on %s: %w", addr, err)
 	}
 
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		_ = tcpListener.Close()
-		return nil, nil, fmt.Errorf("resolve SOCKS5 UDP address %s: %w", addr, err)
+		return nil, fmt.Errorf("resolve SOCKS5 UDP address %s: %w", addr, err)
 	}
 	udpConn, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
 		_ = tcpListener.Close()
-		return nil, nil, fmt.Errorf("listen SOCKS5 UDP on %s: %w", addr, err)
+		return nil, fmt.Errorf("listen SOCKS5 UDP on %s: %w", addr, err)
 	}
 	server.UDPConn = udpConn
 
-	running := &runningSOCKS5Server{
+	return &runningSOCKS5Server{
 		server:      server,
 		tcpListener: tcpListener,
 		udpConn:     udpConn,
-	}
+		connections: make(map[*net.TCPConn]struct{}),
+	}, nil
+}
+
+func (s *runningSOCKS5Server) serve() <-chan error {
 	rawErrors := make(chan error, 2)
 	serveErr := make(chan error, 1)
 
 	go func() {
-		err := running.serveTCP()
+		err := s.serveTCP()
 		if err != nil && !errors.Is(err, net.ErrClosed) {
-			_ = running.Close()
+			_ = s.Close()
 		} else {
 			err = nil
 		}
 		rawErrors <- err
 	}()
 	go func() {
-		err := running.serveUDP()
+		err := s.serveUDP()
 		if err != nil && !errors.Is(err, net.ErrClosed) {
-			_ = running.Close()
+			_ = s.Close()
 		} else {
 			err = nil
 		}
@@ -130,7 +205,7 @@ func startSOCKS5ProxyServer(addr string, handler socks5.Handler) (*runningSOCKS5
 		close(serveErr)
 	}()
 
-	return running, serveErr, nil
+	return serveErr
 }
 
 func (s *runningSOCKS5Server) serveTCP() error {
@@ -139,12 +214,25 @@ func (s *runningSOCKS5Server) serveTCP() error {
 		if err != nil {
 			return err
 		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			conn.Close()
+			return net.ErrClosed
+		}
+		s.connections[conn] = struct{}{}
+		s.mu.Unlock()
 		go s.handleTCPConnection(conn)
 	}
 }
 
 func (s *runningSOCKS5Server) handleTCPConnection(conn *net.TCPConn) {
-	defer conn.Close()
+	defer func() {
+		conn.Close()
+		s.mu.Lock()
+		delete(s.connections, conn)
+		s.mu.Unlock()
+	}()
 	if err := s.server.Negotiate(conn); err != nil {
 		log.Printf("SOCKS5 negotiation error: %v", err)
 		return
@@ -192,6 +280,16 @@ func (s *runningSOCKS5Server) Close() error {
 	}
 	var closeErr error
 	s.close.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		connections := make([]*net.TCPConn, 0, len(s.connections))
+		for conn := range s.connections {
+			connections = append(connections, conn)
+		}
+		s.mu.Unlock()
+		for _, conn := range connections {
+			conn.Close()
+		}
 		tcpErr := s.tcpListener.Close()
 		if errors.Is(tcpErr, net.ErrClosed) {
 			tcpErr = nil
@@ -200,7 +298,11 @@ func (s *runningSOCKS5Server) Close() error {
 		if errors.Is(udpErr, net.ErrClosed) {
 			udpErr = nil
 		}
-		closeErr = errors.Join(tcpErr, udpErr)
+		var handlerErr error
+		if closer, ok := s.server.Handle.(interface{ Close() error }); ok {
+			handlerErr = closer.Close()
+		}
+		closeErr = errors.Join(tcpErr, udpErr, handlerErr)
 	})
 	return closeErr
 }

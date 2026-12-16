@@ -9,6 +9,28 @@ import (
 	"time"
 )
 
+func TestGetGlobMatchesHostPatterns(t *testing.T) {
+	manager := NewCacheManager()
+	for _, tt := range []struct {
+		pattern string
+		host    string
+		want    bool
+	}{
+		{pattern: "api.*.example.test", host: "api.eu.west.example.test", want: true},
+		{pattern: "api.*.example.test", host: "api.eu.example.test.invalid", want: false},
+		{pattern: "node[1-3]?.example.test", host: "node2a.example.test", want: true},
+		{pattern: "node[1-3]?.example.test", host: "node4a.example.test", want: false},
+	} {
+		pattern, err := manager.GetGlob(tt.pattern)
+		if err != nil {
+			t.Fatalf("compile %q: %v", tt.pattern, err)
+		}
+		if got := pattern.Match(tt.host); got != tt.want {
+			t.Errorf("%q matches %q = %v, want %v", tt.pattern, tt.host, got, tt.want)
+		}
+	}
+}
+
 func TestResolveExternalHostPreservesCachedOrder(t *testing.T) {
 	manager := NewCacheManager()
 	hostname := "ordered.example"

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 	explru "github.com/hashicorp/golang-lru/v2/expirable"
 )
+
+var errUncachedRuleIP = errors.New("rule IP is not in the DNS cache")
 
 type ProxyDecisionResult struct {
 	Proxy     string
@@ -64,6 +67,18 @@ func (d *ProxyDecision) GetProxyForHost(host string) (proxyURL string, decision 
 	return
 }
 
+func (d *ProxyDecision) cachedProxyForHost(host string) (string, bool) {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	result, known := d.evaluateRules(host, func(host string) ([]net.IP, error) {
+		if ips, ok := d.cache.LookupCachedHost(host); ok {
+			return ips, nil
+		}
+		return nil, errUncachedRuleIP
+	})
+	proxyURL, exists := d.config.Proxies[result.Proxy]
+	return proxyURL, known && exists
+}
+
 func (d *ProxyDecision) getProxyDecision(host string) ProxyDecisionResult {
 	if result, exists := d.hostCache.Get(host); exists {
 		d.logger.Debug("Host cache hit for %s: proxy=%s, rule=%s", host, result.Proxy, result.RuleName)
@@ -75,7 +90,7 @@ func (d *ProxyDecision) getProxyDecision(host string) ProxyDecisionResult {
 		return result
 	}
 
-	result := d.evaluateRules(host)
+	result, _ := d.evaluateRules(host, d.cache.ResolveHost)
 
 	switch result.MatchType {
 	case "ip":
@@ -87,7 +102,7 @@ func (d *ProxyDecision) getProxyDecision(host string) ProxyDecisionResult {
 	return result
 }
 
-func (d *ProxyDecision) evaluateRules(host string) ProxyDecisionResult {
+func (d *ProxyDecision) evaluateRules(host string, resolve func(string) ([]net.IP, error)) (ProxyDecisionResult, bool) {
 OuterLoop:
 	for _, rule := range d.config.Rules {
 		matchFound := false
@@ -120,36 +135,58 @@ OuterLoop:
 			}
 		}
 
-		if len(parsedIps) > 0 {
-			targetIPs, err := d.cache.ResolveHost(host)
-			if err == nil {
-				d.logger.Debug("Resolved target host %s to %v", host, targetIPs)
-
-				for _, ipPattern := range parsedIps {
-					isNegation := strings.HasPrefix(ipPattern, "!")
-					actualIP := strings.TrimPrefix(ipPattern, "!")
-
-					if d.checkIPMatch(actualIP, targetIPs) {
-						if isNegation {
-							d.logger.Debug("Rule '%s' negated by IP pattern '%s' for host '%s'. Skipping rule.", rule.Name, ipPattern, host)
-							continue OuterLoop
-						}
-						if !matchFound {
-							d.logger.Debug("Rule '%s' match: target '%s', pattern '%s'", rule.Name, host, ipPattern)
-							matchFound = true
-							matchType = "ip"
-						}
-					}
+		var targetIPs []net.IP
+		var targetErr error
+		unknownMatch, unknownExclusion := false, false
+		for _, ipPattern := range parsedIps {
+			isNegation := strings.HasPrefix(ipPattern, "!")
+			if matchFound && !isNegation {
+				continue
+			}
+			if targetIPs == nil && targetErr == nil {
+				targetIPs, targetErr = resolve(host)
+				if targetErr != errUncachedRuleIP && (targetErr != nil || len(targetIPs) == 0) {
+					break
+				}
+				if targetErr == nil {
+					d.logger.Debug("Resolved target host %s to %v", host, targetIPs)
 				}
 			}
+			matches, err := false, targetErr
+			if err == nil {
+				matches, err = d.checkIPMatch(strings.TrimPrefix(ipPattern, "!"), targetIPs, resolve)
+			}
+			if err == errUncachedRuleIP {
+				if isNegation {
+					unknownExclusion = true
+				} else {
+					unknownMatch = true
+				}
+				continue
+			}
+			if !matches {
+				continue
+			}
+			if isNegation {
+				d.logger.Debug("Rule '%s' negated by IP pattern '%s' for host '%s'. Skipping rule.", rule.Name, ipPattern, host)
+				continue OuterLoop
+			}
+			d.logger.Debug("Rule '%s' match: target '%s', pattern '%s'", rule.Name, host, ipPattern)
+			matchFound = true
+			matchType = "ip"
 		}
 
+		// A matching exclusion skips the rule above, even if an earlier
+		// IP pattern depended on a DNS answer absent from the cache.
+		if matchFound && unknownExclusion || !matchFound && unknownMatch {
+			return ProxyDecisionResult{}, false
+		}
 		if matchFound {
 			return ProxyDecisionResult{
 				Proxy:     rule.Proxy,
 				RuleName:  rule.Name,
 				MatchType: matchType,
-			}
+			}, true
 		}
 	}
 
@@ -157,30 +194,30 @@ OuterLoop:
 		Proxy:     d.config.DefaultProxy,
 		RuleName:  "default",
 		MatchType: "default",
-	}
+	}, true
 }
 
-func (d *ProxyDecision) checkIPMatch(pattern string, targetIPs []net.IP) bool {
+func (d *ProxyDecision) checkIPMatch(pattern string, targetIPs []net.IP, resolve func(string) ([]net.IP, error)) (bool, error) {
 	if ipNet, err := d.cache.GetCIDRNet(pattern); err == nil {
 		for _, tip := range targetIPs {
 			if ipNet.Contains(tip) {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	}
 
-	ruleIPs, err := d.cache.ResolveHost(pattern)
+	ruleIPs, err := resolve(pattern)
 	if err == nil {
 		for _, rip := range ruleIPs {
 			for _, tip := range targetIPs {
 				if rip.Equal(tip) {
-					return true
+					return true, nil
 				}
 			}
 		}
-	} else {
+	} else if err != errUncachedRuleIP {
 		d.logger.Debug("Failed to resolve domain rule '%s': %v", pattern, err)
 	}
-	return false
+	return false, err
 }

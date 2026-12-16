@@ -10,10 +10,13 @@ import (
 type Logger struct {
 	logLevelInt int
 	fileLogger  *FileLogger
+	writing     *FileLogger
 	mu          sync.RWMutex
 	logChan     chan string
-	done        chan struct{}
 	wg          sync.WaitGroup
+	closed      bool
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 type ConfigProvider interface {
@@ -43,7 +46,6 @@ func NewLogger(config ConfigProvider) *Logger {
 		logLevelInt: config.GetLogLevelInt(),
 		fileLogger:  fileLogger,
 		logChan:     make(chan string, LogBufferSize),
-		done:        make(chan struct{}),
 	}
 
 	l.wg.Add(1)
@@ -54,37 +56,34 @@ func NewLogger(config ConfigProvider) *Logger {
 
 func (l *Logger) startWorker() {
 	defer l.wg.Done()
-	for {
-		select {
-		case msg, ok := <-l.logChan:
-			if !ok {
-				return
-			}
-			l.mu.RLock()
-			fLogger := l.fileLogger
-			l.mu.RUnlock()
+	for msg := range l.logChan {
+		l.mu.Lock()
+		writer := l.fileLogger
+		l.writing = writer
+		l.mu.Unlock()
+		if writer == nil {
+			log.Printf("%s", msg)
+			continue
+		}
+		writer.Printf("%s", msg)
 
-			if fLogger != nil {
-				fLogger.Printf("%s", msg)
-			} else {
-				log.Printf("%s", msg)
-			}
-		case <-l.done:
-			close(l.logChan)
-			for msg := range l.logChan {
-				if l.fileLogger != nil {
-					l.fileLogger.Printf("%s", msg)
-				} else {
-					log.Printf("%s", msg)
-				}
-			}
-			return
+		l.mu.Lock()
+		l.writing = nil
+		replaced := l.fileLogger != writer
+		l.mu.Unlock()
+		if replaced {
+			writer.Close()
 		}
 	}
 }
 
 func (l *Logger) Printf(format string, v ...interface{}) {
 	msg := fmt.Sprintf(format, v...)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return
+	}
 
 	select {
 	case l.logChan <- msg:
@@ -100,16 +99,19 @@ func (l *Logger) ShouldLog(level int) bool {
 }
 
 func (l *Logger) Close() error {
-	close(l.done)
-	l.wg.Wait()
+	l.closeOnce.Do(func() {
+		l.mu.Lock()
+		l.closed = true
+		writer := l.fileLogger
+		close(l.logChan)
+		l.mu.Unlock()
+		l.wg.Wait()
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.fileLogger != nil {
-		return l.fileLogger.Close()
-	}
-	return nil
+		if writer != nil {
+			l.closeErr = writer.Close()
+		}
+	})
+	return l.closeErr
 }
 
 func (l *Logger) Debug(format string, v ...interface{}) {
@@ -143,13 +145,21 @@ func (l *Logger) Reconfigure(config ConfigProvider) {
 		return
 	}
 
+	level := config.GetLogLevelInt()
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		newFileLogger.Close()
+		return
+	}
 	oldFileLogger := l.fileLogger
-	l.logLevelInt = config.GetLogLevelInt()
+	// If a write is in flight, the worker will close the replaced writer.
+	closeOld := oldFileLogger != nil && oldFileLogger != l.writing
+	l.logLevelInt = level
 	l.fileLogger = newFileLogger
 	l.mu.Unlock()
 
-	if oldFileLogger != nil {
+	if closeOld {
 		oldFileLogger.Close()
 	}
 }

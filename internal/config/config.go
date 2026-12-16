@@ -83,8 +83,6 @@ func (c *ProxyConfig) afterLoad(httpClientFunc HTTPClientFunc, cacheOnly bool, f
 
 	if c.logger == nil {
 		c.logger = logging.NewLogger(c)
-	} else {
-		c.logger.Reconfigure(c)
 	}
 
 	configDir := filepath.Dir(c.configPath)

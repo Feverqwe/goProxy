@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"goProxy/internal/cache"
-	"goProxy/internal/config"
 	"goProxy/internal/logging"
 
 	"github.com/txthinking/socks5"
@@ -23,22 +22,33 @@ var bufferPool = sync.Pool{
 }
 
 type SocksHandler struct {
-	ph             *ProxyHandler
-	logger         *logging.Logger
-	udpManager     *UDPSessionManager
-	defaultHandler *socks5.DefaultHandle
+	ph         *ProxyHandler
+	logger     *logging.Logger
+	udpManager *UDPSessionManager
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
-func NewSocksHandler(ph *ProxyHandler, config *config.ProxyConfig, cacheManager *cache.CacheManager, logger *logging.Logger) *SocksHandler {
+func NewSocksHandler(ph *ProxyHandler) *SocksHandler {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &SocksHandler{
-		ph:             ph,
-		logger:         logger,
-		udpManager:     NewUDPSessionManager(1 * time.Minute),
-		defaultHandler: &socks5.DefaultHandle{},
+		ph:         ph,
+		logger:     ph.logger,
+		udpManager: NewUDPSessionManager(1 * time.Minute),
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 }
 
+func (s *SocksHandler) Close() error {
+	s.cancel()
+	return s.udpManager.Close()
+}
+
 func (s *SocksHandler) TCPHandle(server *socks5.Server, conn *net.TCPConn, r *socks5.Request) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	s.ph.mu.RLock()
 	currentDecision := s.ph.decision
 	s.ph.mu.RUnlock()
@@ -103,7 +113,9 @@ func (s *SocksHandler) TCPHandle(server *socks5.Server, conn *net.TCPConn, r *so
 		s.logger.Info("SOCKS5 Proxy: %s via %s (rule: %s)", target, decision.Proxy, decision.RuleName)
 	}
 
-	ctx := context.WithValue(context.Background(), proxyURLContextKey, proxyURL)
+	ctx := context.WithValue(s.ctx, requestRouteContextKey, requestRoute{currentDecision, target, proxyURL})
+	var client net.Conn = conn
+	ctx = context.WithValue(ctx, tunnelClientContextKey, &client)
 	remote, err := s.ph.dialContext(ctx, "tcp", targetHost)
 	if err != nil {
 		s.logger.Error("SOCKS5 Dial Error (%s): %v", target, err)
@@ -168,13 +180,15 @@ func proxyTCPConnections(left, right net.Conn) error {
 }
 
 func (s *SocksHandler) UDPHandle(server *socks5.Server, addr *net.UDPAddr, d *socks5.Datagram) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	s.ph.mu.RLock()
 	currentDecision := s.ph.decision
 	s.ph.mu.RUnlock()
 
 	targetHost := d.Address()
 	target, port, _ := net.SplitHostPort(targetHost)
-	clientKey := addr.String() + "->" + targetHost
 
 	proxyURL, decision, err := currentDecision.GetProxyForHost(target)
 	if err != nil {
@@ -187,88 +201,30 @@ func (s *SocksHandler) UDPHandle(server *socks5.Server, addr *net.UDPAddr, d *so
 		return nil
 	}
 
-	extIp4 := currentDecision.config.ExternalIp4
-	extIp6 := currentDecision.config.ExternalIp6
-	extDns := currentDecision.config.ExternalDns
-	dnsOptions := cache.ExternalDNSOptions{
-		Server:     extDns,
-		SourceIPv4: extIp4,
-		SourceIPv6: extIp6,
+	route, parsedProxyURL := udpRouteFor(currentDecision, proxyURL)
+	if proxyURL != "" && parsedProxyURL == nil {
+		s.logger.Warn("UDP Associate only supports SOCKS5 upstream. Falling back to direct for %s", target)
 	}
+	// The same client and destination can select a different route after a
+	// reload or DNS-dependent rule change. Never reuse a session from another
+	// upstream or direct-connection binding.
+	clientKey := addr.String() + "->" + targetHost + "\x00" + route.proxyURL + "\x00" + route.dns.Server + "\x00" + route.dns.SourceIPv4 + "\x00" + route.dns.SourceIPv6
 
-	var parsedProxyURL *url.URL
-	if proxyURL == "" {
-		if extIp4 == "" && extIp6 == "" && extDns == "" {
-			return s.defaultHandler.UDPHandle(server, addr, d)
-		}
-	} else {
-		parsedProxyURL, err = url.Parse(proxyURL)
-		if err != nil || (parsedProxyURL.Scheme != "socks5" && parsedProxyURL.Scheme != "socks5h") {
-			s.logger.Warn("UDP Associate only supports SOCKS5 upstream. Falling back to direct for %s", target)
-			return s.defaultHandler.UDPHandle(server, addr, d)
-		}
-	}
-
-	session, err := s.udpManager.GetOrCreate(clientKey, func() (net.Conn, error) {
-		if proxyURL == "" {
+	dial := func() (net.Conn, error) {
+		if parsedProxyURL == nil {
 			s.logger.Info("SOCKS5 UDP Direct: %s (rule: %s)", target, decision.RuleName)
-			dialer := net.Dialer{
-				Timeout: 10 * time.Second,
-			}
-
-			ips, err := currentDecision.cache.ResolveExternalHost(target, dnsOptions)
-			if err != nil {
-				s.logger.Error("SOCKS5 UDP DNS Resolve Error for %s: %v", target, err)
-				return nil, err
-			}
-
-			if len(ips) == 0 {
-				return nil, fmt.Errorf("no IP addresses found for host: %s", target)
-			}
-
-			targetIP, sourceIP := getTargetAndSourceIp(ips, extIp4, extIp6)
-			if targetIP == nil {
-				return nil, fmt.Errorf("no IP addresses for %s are compatible with the configured source IPs", target)
-			}
-			if sourceIP != "" {
-				source, err := parseSourceIP(sourceIP, targetIP.To4() != nil)
-				if err != nil {
-					return nil, err
-				}
-				dialer.LocalAddr = &net.UDPAddr{IP: source}
-			}
-
-			targetIPAddr := net.JoinHostPort(targetIP.String(), port)
-			upstreamConn, err := dialer.Dial("udp", targetIPAddr)
-			if err != nil {
-				s.logger.Error("SOCKS5 UDP Direct Dial Error: %v", err)
-				return nil, err
-			}
-			return upstreamConn, nil
+			return dialUDPDirect(s.ctx, currentDecision.cache, target, port, route.dns)
 		}
-
 		s.logger.Info("SOCKS5 UDP Proxy: %s via %s (rule: %s)", target, decision.Proxy, decision.RuleName)
-		user, pass := "", ""
-		if parsedProxyURL.User != nil {
-			user = parsedProxyURL.User.Username()
-			pass, _ = parsedProxyURL.User.Password()
-		}
-
-		client, err := socks5.NewClient(parsedProxyURL.Host, user, pass, 30, 0)
-		if err != nil {
-			s.logger.Error("SOCKS5 UDP Client Error: %v", err)
-			return nil, err
-		}
-
-		upstreamConn, err := client.Dial("udp", targetHost)
-		if err != nil {
-			s.logger.Error("SOCKS5 UDP Upstream Dial Error: %v", err)
-			return nil, err
-		}
-		return upstreamConn, nil
+		upstreamDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		return dialUDPUpstream(s.ctx, parsedProxyURL, targetHost, upstreamDialer.DialContext)
+	}
+	destination := routedDestination{host: destinationHost(target), udp: true}
+	session, err := s.udpManager.GetOrCreate(clientKey, func() (net.Conn, error) {
+		return s.ph.openRoutedConnection(s.ctx, currentDecision, destination, route, nil, dial)
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("dial SOCKS5 UDP destination %s: %w", targetHost, err)
 	}
 
 	upstreamConn, sessionOpen := session.conn()
@@ -291,6 +247,95 @@ func (s *SocksHandler) UDPHandle(server *socks5.Server, addr *net.UDPAddr, d *so
 	return err
 }
 
+func dialUDPDirect(ctx context.Context, cacheManager *cache.CacheManager, target, port string, dns cache.ExternalDNSOptions) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var dialer net.Dialer
+	if dns == (cache.ExternalDNSOptions{}) {
+		return dialer.DialContext(ctx, "udp", net.JoinHostPort(target, port))
+	}
+	ips, err := cacheManager.ResolveExternalHostContext(ctx, target, dns)
+	if err != nil {
+		return nil, err
+	}
+	targetIP, sourceIP := getTargetAndSourceIp(ips, dns.SourceIPv4, dns.SourceIPv6)
+	if targetIP == nil {
+		return nil, fmt.Errorf("no IP addresses for %s are compatible with the configured source IPs", target)
+	}
+	if sourceIP != "" {
+		source, err := parseSourceIP(sourceIP, targetIP.To4() != nil)
+		if err != nil {
+			return nil, err
+		}
+		dialer.LocalAddr = &net.UDPAddr{IP: source}
+	}
+	return dialer.DialContext(ctx, "udp", net.JoinHostPort(targetIP.String(), port))
+}
+
+func dialUDPUpstream(ctx context.Context, proxyURL *url.URL, target string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	proxyAddr, err := socks5ProxyAddress(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	user, pass := "", ""
+	if proxyURL.User != nil {
+		user = proxyURL.User.Username()
+		pass, _ = proxyURL.User.Password()
+	}
+	client, err := socks5.NewClient(proxyAddr, user, pass, 30, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	// Client.Dial clones its receiver and does not close sockets on handshake
+	// failure. Track the native sockets through per-client dial hooks so every
+	// error path can release them, including failure to create the UDP relay.
+	type handshakeConnection struct {
+		conn     net.Conn
+		stop     func() bool
+		canceled chan struct{}
+	}
+	var connections []handshakeConnection
+	nativeDial := func(network, _ string, remote string) (net.Conn, error) {
+		conn, err := dial(dialCtx, network, remote)
+		if conn != nil {
+			canceled := make(chan struct{})
+			stop := context.AfterFunc(dialCtx, func() {
+				conn.Close()
+				close(canceled)
+			})
+			connections = append(connections, handshakeConnection{conn, stop, canceled})
+		}
+		return conn, err
+	}
+	client.DialTCP = nativeDial
+	client.DialUDP = nativeDial
+	conn, err := client.Dial("udp", target)
+	// Stop and join cancellation callbacks before handing successful sockets
+	// to the session owner; canceling the handshake must not close that session.
+	for _, connection := range connections {
+		if !connection.stop() {
+			<-connection.canceled
+		}
+	}
+	if ctxErr := dialCtx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	if err != nil {
+		for _, connection := range connections {
+			connection.conn.Close()
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
 func (s *SocksHandler) listenUpstreamUDP(server *socks5.Server, clientAddr *net.UDPAddr, target string, session *UDPSession, clientKey string) {
 	defer s.udpManager.Delete(clientKey, session)
 
@@ -306,11 +351,13 @@ func (s *SocksHandler) listenUpstreamUDP(server *socks5.Server, clientAddr *net.
 		return
 	}
 
+	// Closing an expired session interrupts this read, even for one-way traffic.
 	for {
-		upstream.SetReadDeadline(time.Now().Add(2 * time.Minute))
-
 		n, err := upstream.Read(buf)
 		if err != nil {
+			return
+		}
+		if !session.touch() {
 			return
 		}
 

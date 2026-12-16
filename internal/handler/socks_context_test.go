@@ -168,8 +168,8 @@ func TestSOCKS5UpstreamConnectionSupportsHalfClose(t *testing.T) {
 		t.Fatalf("dial through SOCKS5: %v", err)
 	}
 	defer conn.Close()
-	if _, ok := conn.(*net.TCPConn); !ok {
-		t.Fatalf("connection type = %T, want native *net.TCPConn", conn)
+	if _, ok := conn.(*routedConn).Conn.(*net.TCPConn); !ok {
+		t.Fatalf("connection wraps %T, want native *net.TCPConn", conn.(*routedConn).Conn)
 	}
 	closeWriter, ok := conn.(interface{ CloseWrite() error })
 	if !ok {

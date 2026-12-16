@@ -49,7 +49,7 @@ func TestProxyEnvironmentIsIgnored(t *testing.T) {
 	if !ok {
 		t.Fatalf("direct client transport type = %T, want *roundTripperWithContext", client.Transport)
 	}
-	if transport.base.Proxy != nil {
-		t.Fatal("direct HTTP client still uses an environment proxy")
+	if transport.handler != handler {
+		t.Fatal("direct HTTP client does not share the proxy handler")
 	}
 }

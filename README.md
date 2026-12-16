@@ -23,7 +23,7 @@ operation as a public Internet-facing proxy.
 
 Download a prebuilt package from
 [GitHub Releases](https://github.com/Feverqwe/goProxy/releases), or build the
-project from source with Go 1.25 or newer:
+project from source with Go 1.26 or newer:
 
 ```sh
 git clone https://github.com/Feverqwe/goProxy.git
@@ -271,8 +271,22 @@ kill -HUP <pid>
 Set `autoReloadHours` to periodically refresh remote rules. `SIGINT` and
 `SIGTERM` shut the process down gracefully.
 
-Listener addresses are reloadable. If an address changes, goProxy opens the
-replacement listener before closing the old one.
+On reload, goProxy reevaluates open HTTP connections, CONNECT tunnels, and
+SOCKS5 TCP and UDP sessions. It closes the affected connections if the new
+configuration blocks the destination, selects a different upstream, switches
+between direct and upstream, or changes the source addresses or DNS server for
+a direct route. Connections whose routes stay the same remain open.
+This check uses cached DNS answers. If an IP rule needs a DNS answer absent
+from the cache, goProxy closes the affected connection and resolves the
+destination on the next request.
+
+Between reloads, HTTP keep-alive requests can reuse an existing connection
+on its original route. A blocked request is rejected before connection reuse.
+
+Listener addresses are reloadable. goProxy binds all replacement listeners
+before applying the configuration and closing the old listeners. If a
+replacement cannot bind, the previous configuration and connections stay
+active. Replacing or disabling a listener closes the connections it owns.
 
 ## Protocol notes
 
@@ -280,6 +294,7 @@ replacement listener before closing the old one.
 - SOCKS5 supports TCP CONNECT and UDP ASSOCIATE.
 - SOCKS5 UDP can use a direct route or a SOCKS5/SOCKS5h upstream. A route that
   points to an HTTP/HTTPS upstream falls back to a direct UDP connection.
+- UDP sessions expire after one minute without datagrams in either direction.
 - `externalIf`, `externalIp4`, `externalIp6`, and `externalDns` affect direct
   connections, including direct SOCKS5 UDP traffic.
 

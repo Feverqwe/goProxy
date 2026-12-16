@@ -10,7 +10,7 @@ on:
   workflow_dispatch:  # Allow manual triggering
 
 env:
-  GO_VERSION: '1.24.0'
+  GO_VERSION: '1.26.0'
 
 jobs:
   version-check:

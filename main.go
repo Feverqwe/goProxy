@@ -23,6 +23,17 @@ const (
 	ReleasesURL      = "https://github.com/Feverqwe/goProxy/releases"
 )
 
+type proxyTray interface {
+	Start()
+	Exit()
+	GetQuitChan() <-chan struct{}
+	GetReloadChan() <-chan struct{}
+	GetReloadRulesChan() <-chan struct{}
+	GetOpenConfigChan() <-chan struct{}
+	GetCheckUpdateChan() <-chan struct{}
+	GetReportChan() <-chan tray.ReportPeriod
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "report" {
 		if err := runReportCommand(os.Args[2:], os.Stdout, os.Stderr, time.Now()); err != nil {
@@ -50,6 +61,10 @@ func main() {
 }
 
 func runProxy(configPath string) error {
+	return runProxyWithTray(configPath, func() proxyTray { return tray.NewTrayManager() })
+}
+
+func runProxyWithTray(configPath string, newTray func() proxyTray) error {
 	cacheManager := cache.NewCacheManager()
 
 	configMutex := &sync.Mutex{}
@@ -69,91 +84,57 @@ func runProxy(configPath string) error {
 	signal.Notify(sigChan, syscall.SIGHUP, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigChan)
 
-	trayManager := tray.NewTrayManager()
+	trayManager := newTray()
 	var reportMutex sync.Mutex
 	var reportWG sync.WaitGroup
 
-	startServer := func(addr string) error {
+	bindServer := func(addr string) (*runningHTTPServer, error) {
 		if addr == "" {
-			if currentHTTPServer != nil {
-				logger.Info("Stopping old HTTP server...")
-				if err := currentHTTPServer.Close(); err != nil {
-					logger.Error("Error closing old HTTP server: %v", err)
-				}
-				currentHTTPServer = nil
-			}
-			return nil
+			return nil, nil
 		}
-
-		newServer, serveErr, err := startHTTPProxyServer(addr, proxyHandler)
-		if err != nil {
-			return err
+		return bindHTTPProxyServer(addr, proxyHandler)
+	}
+	startServer := func(server *runningHTTPServer, addr string) {
+		if server == nil {
+			return
 		}
-
-		if currentHTTPServer != nil {
-			logger.Info("Stopping old HTTP server...")
-			if err := currentHTTPServer.Close(); err != nil {
-				logger.Error("Error closing old HTTP server: %v", err)
-			}
-		}
-
 		logger.Info("Starting proxy server on %s", addr)
-		currentHTTPServer = newServer
+		serveErr := server.serve()
 		go func() {
 			if err := <-serveErr; err != nil {
 				logger.Error("Server error: %v", err)
 			}
 		}()
-		return nil
 	}
 
-	startSocksServer := func(addr string, ph *handler.ProxyHandler) error {
+	bindSocksServer := func(addr string) (*runningSOCKS5Server, error) {
 		if addr == "" {
-			if currentSOCKS5Server != nil {
-				logger.Info("Stopping old SOCKS5 server...")
-				if err := currentSOCKS5Server.Close(); err != nil {
-					logger.Error("Error closing old SOCKS5 server: %v", err)
-				}
-				currentSOCKS5Server = nil
-			}
-			return nil
+			return nil, nil
 		}
-
-		sh := handler.NewSocksHandler(ph, currentConfig, cacheManager, logger)
-		socksServer, serveErr, err := startSOCKS5ProxyServer(addr, sh)
+		sh := handler.NewSocksHandler(proxyHandler)
+		server, err := bindSOCKS5ProxyServer(addr, sh)
 		if err != nil {
-			return err
+			sh.Close()
+			return nil, err
 		}
-
-		if currentSOCKS5Server != nil {
-			logger.Info("Stopping old SOCKS5 server...")
-			if err := currentSOCKS5Server.Close(); err != nil {
-				logger.Error("Error closing old SOCKS5 server: %v", err)
-			}
+		return server, nil
+	}
+	startSocksServer := func(server *runningSOCKS5Server, addr string) {
+		if server == nil {
+			return
 		}
-
 		logger.Info("Starting SOCKS5 server on %s", addr)
-		currentSOCKS5Server = socksServer
+		serveErr := server.serve()
 		go func() {
 			if err := <-serveErr; err != nil {
 				logger.Debug("SOCKS5 server closed: %v", err)
 			}
 		}()
-		return nil
 	}
 
 	tickerManager := ticker.NewTickerManager()
-	fatalErrChan := make(chan error, 1)
-	stopWithError := func(err error) {
-		logger.Error("Fatal server error: %v", err)
-		select {
-		case fatalErrChan <- err:
-		default:
-		}
-		trayManager.Exit()
-	}
 
-	reloadConfiguration := func(trigger string, forceReload bool) error {
+	reloadConfiguration := func(trigger string, forceReload bool) {
 		configMutex.Lock()
 		defer configMutex.Unlock()
 
@@ -162,44 +143,81 @@ func runProxy(configPath string) error {
 		newConfig, err := currentConfig.ReloadConfig(proxyHandler.GetHTTPClient, forceReload)
 		if err != nil {
 			logger.Error("Error reloading configuration: %v", err)
-			return nil
+			return
 		}
 
 		prevAutoReloadHours := currentConfig.AutoReloadHours
 		prevListenHttpAddr := currentConfig.ListenHttpAddr
 		prevListenSocksAddr := currentConfig.ListenSocksAddr
 
-		currentConfig = newConfig
-
-		if newConfig.AutoReloadHours != prevAutoReloadHours {
-			tickerManager.StartTicker(newConfig.AutoReloadHours)
-		}
-
+		// Prepare every replacement before closing an old listener or publishing
+		// the new routing configuration. A later bind failure must undo all work.
+		newHTTPServer := currentHTTPServer
+		newSOCKS5Server := currentSOCKS5Server
 		if newConfig.ListenHttpAddr != prevListenHttpAddr {
-			if err := startServer(newConfig.ListenHttpAddr); err != nil {
-				return fmt.Errorf("reload HTTP listener: %w", err)
+			newHTTPServer, err = bindServer(newConfig.ListenHttpAddr)
+			if err != nil {
+				logger.Error("Reload rejected: HTTP listener: %v", err)
+				return
 			}
 		}
 
 		if newConfig.ListenSocksAddr != prevListenSocksAddr {
-			if err := startSocksServer(newConfig.ListenSocksAddr, proxyHandler); err != nil {
-				return fmt.Errorf("reload SOCKS5 listener: %w", err)
+			newSOCKS5Server, err = bindSocksServer(newConfig.ListenSocksAddr)
+			if err != nil {
+				if newHTTPServer != currentHTTPServer {
+					if err := newHTTPServer.Close(); err != nil {
+						logger.Error("Error discarding replacement HTTP server: %v", err)
+					}
+				}
+				logger.Error("Reload rejected: SOCKS5 listener: %v", err)
+				return
 			}
 		}
 
-		proxyHandler.UpdateConfig(currentConfig, cacheManager)
-		return nil
+		logger.Reconfigure(newConfig)
+		proxyHandler.UpdateConfig(newConfig, cacheManager)
+		currentConfig = newConfig
+		if newHTTPServer != currentHTTPServer {
+			if currentHTTPServer != nil {
+				logger.Info("Stopping old HTTP server...")
+				if err := currentHTTPServer.Close(); err != nil {
+					logger.Error("Error closing old HTTP server: %v", err)
+				}
+			}
+			currentHTTPServer = newHTTPServer
+			startServer(currentHTTPServer, newConfig.ListenHttpAddr)
+		}
+		if newSOCKS5Server != currentSOCKS5Server {
+			if currentSOCKS5Server != nil {
+				logger.Info("Stopping old SOCKS5 server...")
+				if err := currentSOCKS5Server.Close(); err != nil {
+					logger.Error("Error closing old SOCKS5 server: %v", err)
+				}
+			}
+			currentSOCKS5Server = newSOCKS5Server
+			startSocksServer(currentSOCKS5Server, newConfig.ListenSocksAddr)
+		}
+		if newConfig.AutoReloadHours != prevAutoReloadHours {
+			tickerManager.StartTicker(newConfig.AutoReloadHours)
+		}
 	}
 
-	if err := startServer(currentConfig.ListenHttpAddr); err != nil {
+	currentHTTPServer, err = bindServer(currentConfig.ListenHttpAddr)
+	if err != nil {
 		return err
 	}
-	if err := startSocksServer(currentConfig.ListenSocksAddr, proxyHandler); err != nil {
+	currentSOCKS5Server, err = bindSocksServer(currentConfig.ListenSocksAddr)
+	if err != nil {
 		if currentHTTPServer != nil {
 			_ = currentHTTPServer.Close()
 		}
 		return err
 	}
+
+	startServer(currentHTTPServer, currentConfig.ListenHttpAddr)
+	startSocksServer(currentSOCKS5Server, currentConfig.ListenSocksAddr)
+	tickerManager.StartTicker(currentConfig.AutoReloadHours)
 
 	eventLoopDone := make(chan struct{})
 	go func() {
@@ -211,25 +229,16 @@ func runProxy(configPath string) error {
 			case sig := <-sigChan:
 				switch sig {
 				case syscall.SIGHUP:
-					if err := reloadConfiguration("Received SIGHUP signal", false); err != nil {
-						stopWithError(err)
-						return
-					}
+					reloadConfiguration("Received SIGHUP signal", false)
 				case os.Interrupt, syscall.SIGTERM:
 					logger.Info("Received interrupt signal, shutting down...")
 					trayManager.Exit()
 					return
 				}
 			case <-trayManager.GetReloadChan():
-				if err := reloadConfiguration("Manual reload from tray", false); err != nil {
-					stopWithError(err)
-					return
-				}
+				reloadConfiguration("Manual reload from tray", false)
 			case <-trayManager.GetReloadRulesChan():
-				if err := reloadConfiguration("Force reload rules from tray", true); err != nil {
-					stopWithError(err)
-					return
-				}
+				reloadConfiguration("Force reload rules from tray", true)
 			case <-trayManager.GetOpenConfigChan():
 				config.OpenConfigDirectory(configPath, logger)
 			case <-trayManager.GetCheckUpdateChan():
@@ -244,15 +253,10 @@ func runProxy(configPath string) error {
 					generateAndOpenTrayReport(reportConfig, period, time.Now(), logger)
 				}()
 			case <-tickerManager.GetReloadChan():
-				if err := reloadConfiguration("Periodic update", false); err != nil {
-					stopWithError(err)
-					return
-				}
+				reloadConfiguration("Periodic update", false)
 			}
 		}
 	}()
-
-	tickerManager.StartTicker(currentConfig.AutoReloadHours)
 
 	trayManager.Start()
 	<-eventLoopDone
@@ -270,10 +274,5 @@ func runProxy(configPath string) error {
 	reportWG.Wait()
 	logger.Info("Proxy server stopped")
 
-	select {
-	case err := <-fatalErrChan:
-		return err
-	default:
-		return nil
-	}
+	return nil
 }

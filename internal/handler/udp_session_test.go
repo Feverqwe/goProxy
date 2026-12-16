@@ -6,7 +6,69 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/txthinking/socks5"
 )
+
+type udpReadObserver struct {
+	net.Conn
+	readStarted  chan struct{}
+	readDeadline time.Time
+}
+
+func (c *udpReadObserver) Read(p []byte) (int, error) {
+	close(c.readStarted)
+	return c.Conn.Read(p)
+}
+
+func (c *udpReadObserver) SetReadDeadline(deadline time.Time) error {
+	c.readDeadline = deadline
+	return c.Conn.SetReadDeadline(deadline)
+}
+
+func TestUDPRelayReadUsesSessionIdleTimeout(t *testing.T) {
+	manager := NewUDPSessionManager(time.Minute)
+	defer manager.Close()
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	observed := &udpReadObserver{Conn: conn, readStarted: make(chan struct{})}
+	const key = "client->target"
+	session, err := manager.GetOrCreate(key, func() (net.Conn, error) { return observed, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	socks := &SocksHandler{udpManager: manager}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		socks.listenUpstreamUDP(&socks5.Server{}, nil, "127.0.0.1:1234", session, key)
+	}()
+	select {
+	case <-observed.readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("relay did not begin reading")
+	}
+	if !observed.readDeadline.IsZero() {
+		t.Error("relay set a separate timeout for reading responses")
+	}
+
+	if _, ok := manager.Get(key); !ok {
+		t.Fatal("outgoing activity could not reuse the session")
+	}
+	now := time.Now()
+	if session.closeIfExpired(now, time.Minute) {
+		t.Fatal("outgoing activity did not keep the session open")
+	}
+	if !session.closeIfExpired(now.Add(time.Minute+time.Second), time.Minute) {
+		t.Fatal("idle session stayed open")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("closing the idle session did not unblock the relay")
+	}
+}
 
 func TestUDPSessionActivityIsConcurrentSafe(t *testing.T) {
 	conn, peer := net.Pipe()
@@ -46,7 +108,8 @@ func TestUDPSessionActivityIsConcurrentSafe(t *testing.T) {
 }
 
 func TestUDPSessionManagerGetOrCreateIsAtomic(t *testing.T) {
-	manager := &UDPSessionManager{ttl: time.Minute}
+	manager := NewUDPSessionManager(time.Minute)
+	t.Cleanup(func() { _ = manager.Close() })
 
 	const workers = 16
 	results := make(chan *UDPSession, workers)
@@ -109,21 +172,22 @@ func TestUDPSessionManagerGetOrCreateIsAtomic(t *testing.T) {
 }
 
 func TestUDPSessionManagerStaleDeleteKeepsReplacement(t *testing.T) {
-	manager := &UDPSessionManager{ttl: time.Minute}
+	manager := NewUDPSessionManager(time.Minute)
+	t.Cleanup(func() { _ = manager.Close() })
 
 	oldConn, oldPeer := net.Pipe()
 	defer oldPeer.Close()
-	oldSession, loaded := manager.LoadOrStore("client->target", oldConn)
-	if loaded {
-		t.Fatal("first session unexpectedly reused an existing session")
+	oldSession, err := manager.GetOrCreate("client->target", func() (net.Conn, error) { return oldConn, nil })
+	if err != nil {
+		t.Fatal(err)
 	}
 	manager.Delete("client->target", oldSession)
 
 	newConn, newPeer := net.Pipe()
 	defer newPeer.Close()
-	replacement, loaded := manager.LoadOrStore("client->target", newConn)
-	if loaded {
-		t.Fatal("replacement unexpectedly reused an existing session")
+	replacement, err := manager.GetOrCreate("client->target", func() (net.Conn, error) { return newConn, nil })
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	manager.Delete("client->target", oldSession)

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"maps"
 	"net"
 	"sync"
 	"time"
@@ -17,14 +18,26 @@ type UDPSession struct {
 }
 
 type UDPSessionManager struct {
-	sessions sync.Map // map[string]*UDPSession
+	// mu owns the session map and shutdown state; create serializes dialing per key.
+	sessions map[string]*UDPSession
 	ttl      time.Duration
 	create   singleflight.Group
+	mu       sync.Mutex
+	closed   bool
+	stop     chan struct{}
+	done     chan struct{}
+	close    sync.Once
 }
 
 func NewUDPSessionManager(ttl time.Duration) *UDPSessionManager {
+	if ttl <= 0 {
+		ttl = time.Minute
+	}
 	m := &UDPSessionManager{
-		ttl: ttl,
+		sessions: make(map[string]*UDPSession),
+		ttl:      ttl,
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 
 	go m.cleanup()
@@ -32,64 +45,59 @@ func NewUDPSessionManager(ttl time.Duration) *UDPSessionManager {
 }
 
 func (m *UDPSessionManager) Get(clientAddr string) (*UDPSession, bool) {
-	for {
-		value, ok := m.sessions.Load(clientAddr)
-		if !ok {
-			return nil, false
-		}
-
-		session := value.(*UDPSession)
-		if session.touch() {
-			return session, true
-		}
-		m.sessions.CompareAndDelete(clientAddr, session)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, false
 	}
-}
-
-func (m *UDPSessionManager) LoadOrStore(clientAddr string, conn net.Conn) (*UDPSession, bool) {
-	candidate := newUDPSession(conn)
-	for {
-		value, loaded := m.sessions.LoadOrStore(clientAddr, candidate)
-		if !loaded {
-			return candidate, false
-		}
-
-		existing := value.(*UDPSession)
-		if existing.touch() {
-			candidate.close()
-			return existing, true
-		}
-		m.sessions.CompareAndDelete(clientAddr, existing)
+	if session := m.sessions[clientAddr]; session != nil && session.touch() {
+		return session, true
 	}
+	delete(m.sessions, clientAddr)
+	return nil, false
 }
 
 func (m *UDPSessionManager) GetOrCreate(clientAddr string, createConn func() (net.Conn, error)) (*UDPSession, error) {
-	if session, ok := m.Get(clientAddr); ok {
-		return session, nil
-	}
-
-	value, err, _ := m.create.Do(clientAddr, func() (any, error) {
+	for {
 		if session, ok := m.Get(clientAddr); ok {
 			return session, nil
 		}
 
-		conn, err := createConn()
+		value, err, _ := m.create.Do(clientAddr, func() (any, error) {
+			if session, ok := m.Get(clientAddr); ok {
+				return session, nil
+			}
+			m.mu.Lock()
+			closed := m.closed
+			m.mu.Unlock()
+			if closed {
+				return nil, net.ErrClosed
+			}
+			conn, err := createConn()
+			if err != nil {
+				return nil, err
+			}
+			session := newUDPSession(conn)
+			m.mu.Lock()
+			if m.closed {
+				m.mu.Unlock()
+				session.close()
+				return nil, net.ErrClosed
+			}
+			m.sessions[clientAddr] = session
+			m.mu.Unlock()
+			return session, nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		session, _ := m.LoadOrStore(clientAddr, conn)
-		return session, nil
-	})
-	if err != nil {
-		return nil, err
-	}
 
-	session := value.(*UDPSession)
-	if !session.touch() {
-		m.sessions.CompareAndDelete(clientAddr, session)
-		return m.GetOrCreate(clientAddr, createConn)
+		session := value.(*UDPSession)
+		if session.touch() {
+			return session, nil
+		}
+		m.Delete(clientAddr, session)
 	}
-	return session, nil
 }
 
 func newUDPSession(conn net.Conn) *UDPSession {
@@ -102,7 +110,7 @@ func newUDPSession(conn net.Conn) *UDPSession {
 func (s *UDPSession) touch() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if !s.isOpen() {
 		return false
 	}
 	s.lastActive = time.Now()
@@ -112,10 +120,16 @@ func (s *UDPSession) touch() bool {
 func (s *UDPSession) conn() (net.Conn, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if !s.isOpen() {
 		return nil, false
 	}
 	return s.RemoteConn, true
+}
+
+// isOpen is called under the session mutex. Reload can also invalidate the socket.
+func (s *UDPSession) isOpen() bool {
+	tracked, ok := s.RemoteConn.(*routedConn)
+	return !s.closed && (!ok || !tracked.closed.Load())
 }
 
 func (s *UDPSession) startListener(start func()) {
@@ -151,20 +165,48 @@ func (s *UDPSession) closeIfExpired(now time.Time, ttl time.Duration) bool {
 }
 
 func (m *UDPSessionManager) Delete(clientAddr string, session *UDPSession) {
-	m.sessions.CompareAndDelete(clientAddr, session)
+	m.mu.Lock()
+	if m.sessions[clientAddr] == session {
+		delete(m.sessions, clientAddr)
+	}
+	m.mu.Unlock()
 	session.close()
 }
 
 func (m *UDPSessionManager) cleanup() {
-	ticker := time.NewTicker(m.ttl / 2)
-	for range ticker.C {
-		now := time.Now()
-		m.sessions.Range(func(key, value interface{}) bool {
-			session := value.(*UDPSession)
-			if session.closeIfExpired(now, m.ttl) {
-				m.sessions.CompareAndDelete(key, session)
+	defer close(m.done)
+	interval := max(m.ttl/2, time.Nanosecond)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case now := <-ticker.C:
+			m.mu.Lock()
+			sessions := maps.Clone(m.sessions)
+			m.mu.Unlock()
+			for key, session := range sessions {
+				if session.closeIfExpired(now, m.ttl) {
+					m.Delete(key, session)
+				}
 			}
-			return true
-		})
+		}
 	}
+}
+
+func (m *UDPSessionManager) Close() error {
+	m.close.Do(func() {
+		m.mu.Lock()
+		m.closed = true
+		close(m.stop)
+		sessions := m.sessions
+		m.sessions = nil
+		m.mu.Unlock()
+		for _, session := range sessions {
+			session.close()
+		}
+		<-m.done
+	})
+	return nil
 }

@@ -59,14 +59,14 @@ func TestRunProxyReturnsSOCKS5ListenerError(t *testing.T) {
 	}
 }
 
-func TestStartHTTPProxyServerReturnsListenError(t *testing.T) {
+func TestBindHTTPProxyServerReturnsListenError(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer occupied.Close()
 
-	server, _, err := startHTTPProxyServer(occupied.Addr().String(), http.NotFoundHandler())
+	server, err := bindHTTPProxyServer(occupied.Addr().String(), http.NotFoundHandler())
 	if err == nil {
 		if server != nil {
 			_ = server.Close()
@@ -78,14 +78,14 @@ func TestStartHTTPProxyServerReturnsListenError(t *testing.T) {
 	}
 }
 
-func TestStartSOCKS5ProxyServerReturnsTCPListenError(t *testing.T) {
+func TestBindSOCKS5ProxyServerReturnsTCPListenError(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer occupied.Close()
 
-	server, _, err := startSOCKS5ProxyServer(occupied.Addr().String(), nil)
+	server, err := bindSOCKS5ProxyServer(occupied.Addr().String(), nil)
 	if err == nil {
 		if server != nil {
 			_ = server.Close()
@@ -97,7 +97,7 @@ func TestStartSOCKS5ProxyServerReturnsTCPListenError(t *testing.T) {
 	}
 }
 
-func TestStartSOCKS5ProxyServerClosesTCPWhenUDPListenFails(t *testing.T) {
+func TestBindSOCKS5ProxyServerClosesTCPWhenUDPListenFails(t *testing.T) {
 	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestStartSOCKS5ProxyServerClosesTCPWhenUDPListenFails(t *testing.T) {
 	defer occupiedUDP.Close()
 	addr := occupiedUDP.LocalAddr().String()
 
-	server, _, err := startSOCKS5ProxyServer(addr, nil)
+	server, err := bindSOCKS5ProxyServer(addr, nil)
 	if err == nil {
 		if server != nil {
 			_ = server.Close()
@@ -152,11 +152,12 @@ func TestStartedSOCKS5ProxyAcceptsTCPConnections(t *testing.T) {
 	proxyAddr := reserved.Addr().String()
 	_ = reserved.Close()
 
-	server, serveErr, err := startSOCKS5ProxyServer(proxyAddr, nil)
+	server, err := bindSOCKS5ProxyServer(proxyAddr, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer server.Close()
+	serveErr := server.serve()
 
 	client, err := socks5.NewClient(proxyAddr, "", "", 3, 3)
 	if err != nil {
